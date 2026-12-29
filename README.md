@@ -2,9 +2,10 @@
   <img src="docs/images/icon.png" width="100" alt="ZoomPin 应用图标">
 </p>
 <h1 align="center">ZoomPin</h1>
-<p align="center">截取窗口，随手批注，把参考图贴在最上层。演示时，放大鼠标指向的内容。</p>
+<p align="center"><strong>轻量、低占用的 macOS 菜单栏截图与演示工具</strong></p>
+<p align="center">截图、贴图、批注、实时放大，一键调用。工具栏按需加载，待机时不持续采集屏幕。</p>
 <p align="center">
-  <a href="https://github.com/Hwen-Yong/ZoomPin/releases/download/v0.1.1/ZoomPin-0.1.1-arm64.dmg"><strong>下载 DMG</strong></a> ·
+  <a href="https://github.com/Hwen-Yong/ZoomPin/releases/download/v0.1.2/ZoomPin-0.1.2-arm64.dmg"><strong>下载 DMG</strong></a> ·
   <a href="https://github.com/Hwen-Yong/ZoomPin/releases/latest">版本说明与校验文件</a> ·
   <a href="#默认快捷键">快捷键</a>
 </p>
@@ -16,7 +17,7 @@
 
 ## 安装
 
-1. 下载 **ZoomPin-0.1.1-arm64.dmg**，双击打开，将 **ZoomPin.app** 拖入 **Applications（应用程序）**。
+1. 下载 **ZoomPin-0.1.2-arm64.dmg**，双击打开，将 **ZoomPin.app** 拖入 **Applications（应用程序）**。
 2. 推出磁盘映像，从「应用程序」启动 ZoomPin。点击屏幕顶部菜单栏的图标即可使用或打开设置。
 3. 首次截图或缩放时，在「系统设置 → 隐私与安全性」中允许 ZoomPin 录制屏幕，按提示退出并重新打开。只在透明层上批注无需录屏权限。
 
@@ -54,6 +55,8 @@ shasum -a 256 -c SHA256SUMS.txt
 </p>
 
 需要边讲边操作时，点击 **Live Zoom**，或直接按 **⌥⌘4**。放大画面跟随鼠标，仍可点击原应用。按住 **⌃ Control** 滚动调节倍率，按 Esc 退出。允许「辅助功能」权限后，ZoomPin 可拦截调倍率的滚动事件，避免下方应用同时滚动。
+
+**截取放大画面**　实时缩放时按 **⌥⌘1**，画面会定格，鼠标不再带动画面移动。拖动框选或按空格选全屏。此时不吸附窗口，截图完成或按 Esc 取消后回到正常桌面。想保留当前倍率继续讲解，可在实时缩放时按 **⌥⌘2** 切换到定格缩放。
 
 ## 默认快捷键
 

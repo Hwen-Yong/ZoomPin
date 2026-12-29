@@ -2,11 +2,14 @@ import AppKit
 import Carbon
 import CoreMedia
 import CoreVideo
+import VideoToolbox
 import ScreenCaptureKit
 
 final class LiveZoomView: NSView {
     private(set) var viewport: Viewport
     private let imageLayer = CALayer()
+    private var displayedBuffer: CVPixelBuffer?
+    private var initialFrame: CGImage?
     private let toast = NSTextField(labelWithString: "")
     private var fadeWorkItem: DispatchWorkItem?
 
@@ -22,6 +25,7 @@ final class LiveZoomView: NSView {
 
         imageLayer.contentsGravity = .resize
         imageLayer.magnificationFilter = .linear
+        initialFrame = initialImage
         imageLayer.contents = initialImage
         layer?.addSublayer(imageLayer)
         applyViewport()
@@ -96,7 +100,38 @@ final class LiveZoomView: NSView {
         return viewport.scale
     }
 
-    func updateFrame(_ contents: Any?) {
+    // Retain the displayed buffer, not an extra bitmap per frame. Convert only on capture.
+    func display(_ buffer: CVPixelBuffer) {
+        guard let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else { return }
+        displayedBuffer = buffer
+        initialFrame = nil
+        setContents(surface)
+    }
+
+    func updateFrame(_ image: CGImage?) {
+        displayedBuffer = nil
+        initialFrame = image
+        setContents(image)
+    }
+
+    func frozenImage(density: CGFloat) -> NSImage? {
+        var source = initialFrame
+        if let displayedBuffer {
+            guard VTCreateCGImageFromCVPixelBuffer(displayedBuffer, options: nil, imageOut: &source) == noErr else { return nil }
+        }
+        guard let source else { return nil }
+        let background = NSImage(cgImage: source, size: viewport.size)
+        background.cacheMode = .never
+        // Bake the current transform once, without the toast, cursor or screenshot controls.
+        let scene = Scene(background: background, viewport: viewport)
+        guard let bitmap = scene.render(bounds, density: density) else { return nil }
+        let result = NSImage(size: viewport.size)
+        result.addRepresentation(bitmap)
+        result.cacheMode = .never
+        return result
+    }
+
+    private func setContents(_ contents: Any?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.contents = contents
@@ -284,9 +319,36 @@ final class LiveZoomController {
         }
     }
 
-    func stop() {
-        guard !stopped else { return }
+    var currentScale: CGFloat { view.viewport.scale }
+
+    func freezeForCapture() -> (screen: NSScreen, image: NSImage)? {
+        guard !stopped, let screen = window.screen, let image = view.frozenImage(density: scaleFactor) else { return nil }
+        return (screen, image)
+    }
+
+    // orderOut is asynchronous with respect to WindowServer. Never capture a still-visible overlay.
+    struct Exit {
+        let windowID: CGWindowID
+        let streamStopped: Task<Void, Never>?
+
+        @MainActor
+        func waitForDesktop(isVisible: (CGWindowID) -> Bool = { id in
+            let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]]
+            return info?.first?[kCGWindowIsOnscreen as String] as? Bool == true
+        }) async throws {
+            await streamStopped?.value
+            for _ in 0..<30 {
+                if !isVisible(windowID) { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw CocoaError(.fileReadUnknown)
+        }
+    }
+
+    func stop() -> Exit? {
+        guard !stopped else { return nil }
         stopped = true
+        let id = CGWindowID(clamping: window.windowNumber)
         if let ref = escHotKey {
             UnregisterEventHotKey(ref)
             escHotKey = nil
@@ -312,9 +374,10 @@ final class LiveZoomController {
         let activeStream = stream
         stream = nil
         output = nil
-        if let activeStream {
-            Task { try? await activeStream.stopCapture() }
+        let completion = activeStream.map { capture in
+            Task<Void, Never> { try? await capture.stopCapture() }
         }
+        return Exit(windowID: id, streamStopped: completion)
     }
 
     private func installExitHandlers() {
@@ -434,26 +497,50 @@ final class LiveZoomController {
 
     private func requestStop() {
         guard !stopped else { return }
-        if let onStop { onStop() } else { stop() }
+        if let onStop { onStop() } else { _ = stop() }
+    }
+
+    // A newly ordered window can be absent from the first ScreenCaptureKit snapshot.
+    // An empty exclusion list would feed the magnified output back into the next frame.
+    enum Exclusion: Equatable {
+        case window, application
+
+        static func resolve(windowFound: Bool, applicationFound: Bool) -> Self? {
+            if windowFound { return .window }
+            return applicationFound ? .application : nil
+        }
+    }
+
+    private func captureFilter() async throws -> SCContentFilter? {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        for attempt in 0..<6 {
+            if attempt > 0 { try await Task.sleep(for: .milliseconds(50)) }
+            guard !stopped else { return nil }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard !stopped, let display = content.displays.first(where: { $0.displayID == displayID }),
+                  window.windowNumber > 0 else { return nil }
+            let id = CGWindowID(window.windowNumber)
+            let windows = content.windows.filter { $0.windowID == id }
+            let apps = content.applications.filter { $0.processID == pid }
+            switch Exclusion.resolve(windowFound: !windows.isEmpty, applicationFound: !apps.isEmpty) {
+            case .window:
+                return SCContentFilter(display: display, excludingWindows: windows)
+            case .application:
+                // Keep existing pins visible when only the process is listed.
+                let others = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowID != id }
+                return SCContentFilter(display: display, excludingApplications: apps, exceptingWindows: others)
+            case nil:
+                continue
+            }
+        }
+        return nil
     }
 
     private func startStream() async {
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard !stopped else { return }
-            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            guard let filter = try await captureFilter(), !stopped else {
                 requestStop()
                 return
-            }
-            let ownWindowID = CGWindowID(window.windowNumber)
-            let excluded = content.windows.filter { $0.windowID == ownWindowID }
-            let filter: SCContentFilter
-            if !excluded.isEmpty {
-                filter = SCContentFilter(display: display, excludingWindows: excluded)
-            } else {
-                let ownPID = ProcessInfo.processInfo.processIdentifier
-                let ownApps = content.applications.filter { $0.processID == ownPID }
-                filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
             }
 
             let config = SCStreamConfiguration()
@@ -466,9 +553,8 @@ final class LiveZoomController {
 
             let handler = LiveZoomStreamOutput(
                 onFrame: { [weak self] buffer in
-                    guard let self, !self.stopped,
-                          let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else { return }
-                    self.view.updateFrame(surface)
+                    guard let self, !self.stopped else { return }
+                    self.view.display(buffer)
                     self.syncPointer()
                 },
                 onError: { [weak self] in

@@ -367,6 +367,86 @@ MainActor.assumeIsolated {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         precondition(widths == [64, 32])
 
+        // A mode switch must wait for both the stream and the compositor, even after Esc.
+        var stoppedStream = false
+        var desktopReady = false
+        var checks = 0
+        let shutdown = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(10))
+            stoppedStream = true
+        }
+        let exit = LiveZoomController.Exit(windowID: 42, streamStopped: shutdown)
+        Task { @MainActor in
+            try! await exit.waitForDesktop { id in
+                precondition(stoppedStream && id == 42)
+                checks += 1
+                return checks < 3
+            }
+            desktopReady = true
+        }
+        let deadline = Date().addingTimeInterval(1)
+        while !desktopReady && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(desktopReady && checks == 3)
+
+        // Never start an unfiltered stream, even when the menu-bar app has no other windows.
+        typealias Exclusion = LiveZoomController.Exclusion
+        precondition(Exclusion.resolve(windowFound: false, applicationFound: false) == nil)
+        precondition(Exclusion.resolve(windowFound: false, applicationFound: true) == .application)
+        precondition(Exclusion.resolve(windowFound: true, applicationFound: true) == .window)
+        precondition(Exclusion.resolve(windowFound: true, applicationFound: false) == .window)
+
+        // A 2x backing bitmap must still occupy 1.5x the logical display before and after frame delivery.
+        let retina = scene.render(CGRect(origin: .zero, size: size), density: 2)!.cgImage!
+        let direct = LiveZoomView(size: size, scale: 1.5, pointer: anchor, initialImage: retina, hint: "")
+        let expected = CGRect(x: -anchor.x / 2, y: -anchor.y / 2, width: size.width * 1.5, height: size.height * 1.5)
+        precondition(retina.width == Int(size.width * 2) && direct.contentFrame == expected)
+        for _ in 0..<10 { direct.updateFrame(retina) }
+        precondition(direct.contentFrame == expected && direct.viewport.scale == 1.5)
+
+        // Freeze the actual IOSurface at the last pointer position, not the underlying desktop.
+        do {
+            let view = LiveZoomView(size: CGSize(width: 100, height: 60), scale: 2,
+                                    pointer: CGPoint(x: 25, y: 30), initialImage: retina, hint: "Live Zoom")
+            precondition(view.frozenImage(density: 2) != nil)
+            var buffer: CVPixelBuffer?
+            let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary] as CFDictionary
+            precondition(CVPixelBufferCreate(nil, 200, 120, kCVPixelFormatType_32BGRA, attrs, &buffer) == kCVReturnSuccess)
+            let pixels = buffer!
+            CVPixelBufferLockBaseAddress(pixels, [])
+            for y in 0..<120 {
+                let row = CVPixelBufferGetBaseAddress(pixels)!.advanced(by: y * CVPixelBufferGetBytesPerRow(pixels))
+                    .assumingMemoryBound(to: UInt32.self)
+                for x in 0..<200 { row[x] = y < 60 ? (x < 100 ? 0xffff0000 : 0xff00ff00) : 0xff0000ff }
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            view.display(pixels)
+            let frozen = view.frozenImage(density: 2)!
+            let bitmap = frozen.representations.first as! NSBitmapImageRep
+            // Frozen Live Zoom captures allow free selection only, with no hover or click snapping.
+            let canvas = Canvas(size: frozen.size, mode: .capture, image: frozen, pointer: .zero, windows: [])
+            func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 0,
+                                   windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            canvas.mouseMoved(with: mouse(.mouseMoved, 40, 40))
+            precondition(canvas.snappedWindow == nil)
+            canvas.mouseDown(with: mouse(.leftMouseDown, 40, 40))
+            canvas.mouseUp(with: mouse(.leftMouseUp, 40, 40))
+            precondition(canvas.selection == nil)
+            canvas.mouseDown(with: mouse(.leftMouseDown, 0, 30))
+            canvas.mouseDragged(with: mouse(.leftMouseDragged, 75, 60))
+            canvas.mouseUp(with: mouse(.leftMouseUp, 75, 60))
+            precondition(canvas.selection == CGRect(x: 0, y: 30, width: 75, height: 30))
+            view.follow(CGPoint(x: 99, y: 59))
+            view.updateFrame(nil)
+            precondition(bitmap.pixelsWide == 200 && bitmap.pixelsHigh == 120)
+            precondition(bitmap.colorAt(x: 130, y: 20)!.redComponent > 0.9)
+            precondition(bitmap.colorAt(x: 170, y: 20)!.greenComponent > 0.9)
+            precondition(bitmap.colorAt(x: 70, y: 100)!.blueComponent > 0.9)
+            let crop = Scene(background: frozen, viewport: Viewport(size: frozen.size)).render(canvas.selection!, density: 2)!
+            precondition(crop.pixelsWide == 150 && crop.pixelsHigh == 60 && crop.colorAt(x: 130, y: 20)!.redComponent > 0.9)
+        }
+
         // LiveZoomView respects configured initial scale (including < 2.0x), follows pointer, and zooms dynamically around cursor.
         let liveView = LiveZoomView(size: size, scale: 1.5, pointer: CGPoint(x: 300, y: 200), initialImage: nil, hint: "Live Zoom 1.5×")
         precondition(liveView.viewport.scale == 1.5)

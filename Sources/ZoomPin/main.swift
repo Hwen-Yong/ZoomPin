@@ -12,6 +12,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var overlay: NSWindow?
     private var liveZoom: LiveZoomController?
+    private var liveExit: LiveZoomController.Exit?
     private var pins = [NSWindow]()
     private var pinsHidden = false
     private var busy = false
@@ -201,7 +202,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) { stopLiveZoom() }
     @objc private func helpPanel() {
         let scrollTip = settings.liveZoomScrollLabel.isEmpty ? "" : "，按住 \(settings.liveZoomScrollLabel) 并滚动鼠标滚轮或在触控板上滑动可实时调倍率"
-        alert("ZoomPin","截图时悬停并点击可吸附窗口，拖动可自由框选，空格选全屏。框外点击可重选，框外拖动可直接重画。拖动右上角缩放手柄或在框内滚轮缩放可直接贴图。\n定格缩放时滚轮或捏合调倍率，空格拖动平移，右键显示或隐藏工具栏。进入实时缩放（Live Zoom）后画面随鼠标移动且不影响操作\(scrollTip)，按 Esc 或再按缩放快捷键退出。\n数字 1–6 换工具，H 隐藏或显示工具栏，⌘Z 撤销。\n截图和缩放可按回车复制、⌘S 保存、⌘P 贴图。\n贴图右键显示或隐藏工具栏，滚轮缩放，双击关闭。\n截图与屏幕批注可按 Esc 或右键退出。")
+        alert("ZoomPin","截图时悬停并点击可吸附窗口，拖动可自由框选，空格选全屏。框外点击可重选，框外拖动可直接重画。拖动右上角缩放手柄或在框内滚轮缩放可直接贴图。\n定格缩放时滚轮或捏合调倍率，空格拖动平移，右键显示或隐藏工具栏。进入实时缩放（Live Zoom）后可按区域截图快捷键定格放大画面，拖动框选或按空格全屏，不吸附窗口。实时画面随鼠标移动且不影响操作\(scrollTip)，按 Esc 或再按缩放快捷键退出。\n数字 1–6 换工具，H 隐藏或显示工具栏，⌘Z 撤销。\n截图和缩放可按回车复制、⌘S 保存、⌘P 贴图。\n贴图右键显示或隐藏工具栏，滚轮缩放，双击关闭。\n截图与屏幕批注可按 Esc 或右键退出。")
     }
     private func alert(_ title: String, _ text: String) {
         NSApp.activate(ignoringOtherApps:true)
@@ -213,10 +214,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func start(_ mode: Mode) {
         guard !busy else { return }
-        if liveZoom != nil {
+        if mode == .capture, let liveZoom {
+            // Freeze synchronously on the main thread, before another frame or pointer event.
+            guard let frozen = liveZoom.freezeForCapture() else { NSSound.beep(); return }
+            previous = NSWorkspace.shared.frontmostApplication
             stopLiveZoom()
-            if mode == .zoom { return }
+            showCanvas(.capture, on: frozen.screen, mouse: NSEvent.mouseLocation,
+                       image: frozen.image, windows: [])
+            return
         }
+        let freezeScale = mode == .zoom ? liveZoom?.currentScale : nil
+        stopLiveZoom()
         if overlay != nil { finish(nil,nil,.zero); return }
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
@@ -233,22 +241,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     alert("需要屏幕录制权限","请在系统设置 → 隐私与安全性 → 屏幕与系统音频录制中允许 ZoomPin，然后退出并重新打开应用。")
                     return
                 }
-                if mode == .capture {
-                    // Release the window server dictionaries before capturing the full display.
-                    windows = autoreleasepool {
-                        ScreenWindows.current(on: frame, pinWindowNumbers: Set(pins.map(\.windowNumber)))
-                    }
-                }
                 do {
-                    let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32
-                    let content = try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:true)
-                    guard let display = content.displays.first(where: { $0.displayID == id }) else { throw CocoaError(.fileReadUnknown) }
-                    let filter = SCContentFilter(display:display,excludingWindows:[])
-                    let config = SCStreamConfiguration()
-                    config.width = Int(frame.width*screen.backingScaleFactor)
-                    config.height = Int(frame.height*screen.backingScaleFactor)
-                    config.showsCursor = false
-                    let cg = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+                    let cg = try await captureDesktop(on: screen)
+                    if mode == .capture {
+                        windows = captureWindows(on: screen)
+                    }
                     capturedCG = cg
                     image = NSImage(cgImage:cg,size:frame.size)
                     image?.cacheMode = .never
@@ -257,31 +254,65 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
             }
-            let window = KeyWindow(contentRect:frame,styleMask:.borderless,backing:.buffered,defer:false)
-            window.isReleasedWhenClosed = false
-            window.level = .screenSaver
-            window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary]
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.hasShadow = false
-            window.acceptsMouseMovedEvents = true
-            let currentMouse = mode == .capture ? NSEvent.mouseLocation : mouse
-            let pointer = CGPoint(x: currentMouse.x - frame.minX, y: currentMouse.y - frame.minY)
-            let canvas = Canvas(size:frame.size,mode:mode,image:image,pointer:pointer,preferences:settings.values,windows:windows)
-            canvas.finish = { [weak self] in self?.finish($0,$1,$2) }
-            if mode == .zoom {
-                canvas.startLiveZoom = { [weak self] scale in
-                    guard let self else { return }
-                    let target = scale > 1.01 ? scale : self.settings.values.zoom
-                    self.beginLiveZoom(on: screen, scale: target, initialImage: capturedCG)
-                }
-            }
-            window.contentView = canvas
-            overlay = window
-            NSApp.activate(ignoringOtherApps:true)
-            window.makeKeyAndOrderFront(nil)
-            window.makeFirstResponder(canvas)
+            showCanvas(mode, on: screen, mouse: mouse, image: image, windows: windows,
+                       capturedCG: capturedCG, freezeScale: freezeScale)
         }
+    }
+
+    private func captureWindows(on screen: NSScreen) -> [CGRect] {
+        autoreleasepool {
+            ScreenWindows.current(on: screen.frame, pinWindowNumbers: Set(pins.map(\.windowNumber)))
+        }
+    }
+
+    private func showCanvas(_ mode: Mode, on screen: NSScreen, mouse: CGPoint, image: NSImage?,
+                            windows: [CGRect], capturedCG: CGImage? = nil, freezeScale: CGFloat? = nil) {
+        let frame = screen.frame
+        let window = KeyWindow(contentRect:frame,styleMask:.borderless,backing:.buffered,defer:false)
+        window.isReleasedWhenClosed = false
+        window.level = .screenSaver
+        window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary]
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.acceptsMouseMovedEvents = true
+        let currentMouse = mode == .capture ? NSEvent.mouseLocation : mouse
+        let pointer = CGPoint(x: currentMouse.x - frame.minX, y: currentMouse.y - frame.minY)
+        var preferences = settings.values
+        if let freezeScale { preferences.zoom = freezeScale }
+        let canvas = Canvas(size:frame.size,mode:mode,image:image,pointer:pointer,preferences:preferences,windows:windows)
+        canvas.finish = { [weak self] in self?.finish($0,$1,$2) }
+        if mode == .zoom {
+            canvas.startLiveZoom = { [weak self] scale in
+                guard let self else { return }
+                let target = scale > 1.01 ? scale : self.settings.values.zoom
+                self.beginLiveZoom(on: screen, scale: target, initialImage: capturedCG)
+            }
+        }
+        window.contentView = canvas
+        overlay = window
+        NSApp.activate(ignoringOtherApps:true)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(canvas)
+    }
+
+    private func captureDesktop(on screen: NSScreen) async throws -> CGImage {
+        let exit = liveExit
+        try await exit?.waitForDesktop()
+        let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == id }) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let excluded = content.windows.filter { $0.windowID == exit?.windowID }
+        let filter = SCContentFilter(display: display, excludingWindows: excluded)
+        let config = SCStreamConfiguration()
+        config.width = Int(screen.frame.width * screen.backingScaleFactor)
+        config.height = Int(screen.frame.height * screen.backingScaleFactor)
+        config.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        liveExit = nil
+        return image
     }
 
     private func toggleLiveZoom() {
@@ -301,17 +332,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 alert("需要屏幕录制权限","请在系统设置 → 隐私与安全性 → 屏幕与系统音频录制中允许 ZoomPin，然后退出并重新打开应用。")
                 return
             }
-            let frame = screen.frame
             do {
-                let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32
-                let content = try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:true)
-                guard let display = content.displays.first(where: { $0.displayID == id }) else { throw CocoaError(.fileReadUnknown) }
-                let filter = SCContentFilter(display:display,excludingWindows:[])
-                let config = SCStreamConfiguration()
-                config.width = Int(frame.width*screen.backingScaleFactor)
-                config.height = Int(frame.height*screen.backingScaleFactor)
-                config.showsCursor = false
-                let cg = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+                let cg = try await captureDesktop(on: screen)
                 beginLiveZoom(on: screen, scale: settings.values.zoom, initialImage: cg)
             } catch {
                 alert("无法获取屏幕画面",error.localizedDescription)
@@ -326,9 +348,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if settings.values.shortcutsDisabled {
             exitShortcut = ""
         } else {
-            let liveLabel = settings.values.shortcut(for: .liveZoom)?.label ?? ""
-            let zoomLabel = settings.values.shortcut(for: .zoom)?.label ?? ""
-            exitShortcut = !liveLabel.isEmpty ? liveLabel : zoomLabel
+            exitShortcut = settings.values.shortcut(for: .liveZoom)?.label ?? ""
         }
         let controller = LiveZoomController(
             screen: screen,
@@ -347,7 +367,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func stopLiveZoom() {
         guard let controller = liveZoom else { return }
         liveZoom = nil
-        controller.stop()
+        liveExit = controller.stop()
     }
 
     private func finish(_ action: Output?, _ rep: NSBitmapImageRep?, _ rect: CGRect) {
